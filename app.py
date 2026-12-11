@@ -1247,11 +1247,73 @@ def make_zip():
     return zip_path
 
 
+def _diag_fetch(label, fn):
+    t0 = time.time()
+    try:
+        data, ctype = fn()
+        return {
+            "mode": label, "result": "ok", "bytes": len(data),
+            "content_type": (ctype or "")[:80],
+            "ms": int((time.time() - t0) * 1000),
+        }
+    except Exception as e:
+        return {
+            "mode": label, "result": "error", "error": str(e)[:240],
+            "ms": int((time.time() - t0) * 1000),
+        }
+
+
+def diag_report():
+    info = {
+        "python": sys.version.split()[0],
+        "have_cffi": HAVE_CFFI,
+        "cffi_version": None,
+        "start_url": START,
+        "tests": [],
+    }
+    if HAVE_CFFI:
+        try:
+            import curl_cffi as _cc
+            info["cffi_version"] = getattr(_cc, "__version__", None)
+        except Exception:
+            pass
+
+    def _cffi(target):
+        def run():
+            r = cffi.get(START, impersonate=target, timeout=12,
+                         headers={"Accept-Language": "en-US,en;q=0.9"},
+                         allow_redirects=True)
+            if r.status_code >= 400:
+                raise HttpErr(f"HTTP {r.status_code}")
+            return r.content, r.headers.get("Content-Type", "")
+        return run
+
+    if HAVE_CFFI:
+        for t in ("chrome120", "chrome124", "safari17_0"):
+            info["tests"].append(_diag_fetch("cffi:" + t, _cffi(t)))
+
+    def _plain():
+        req = urllib.request.Request(START, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=12, context=ctx) as r:
+            return r.read(), r.headers.get("Content-Type", "")
+
+    info["tests"].append(_diag_fetch("urllib", _plain))
+    return info
+
+
 def dashboard_server(port, host="0.0.0.0"):
     from http.server import BaseHTTPRequestHandler
 
     class DashHandler(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
+        def do_HEAD(self):
+            if self.path in ("/", "/index.html", "/healthz", "/status.json", "/diag"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8" if self.path in ("/", "/index.html") else "application/json")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
         def do_GET(self):
             if self.path in ("/", "/index.html"):
                 body = DASHBOARD_HTML.encode("utf-8")
@@ -1270,6 +1332,14 @@ def dashboard_server(port, host="0.0.0.0"):
                     "visited": DASH.visited,
                 }
                 body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/diag":
+                body = json.dumps(diag_report(), indent=2).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Cache-Control", "no-store")
