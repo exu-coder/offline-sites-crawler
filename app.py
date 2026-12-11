@@ -126,17 +126,37 @@ class HttpErr(Exception):
     pass
 
 
+# Cloudflare on datacenter IPs (Render) rejects Chrome TLS fingerprints,
+# but accepts Safari's. Try Safari first, then fall back.
+IMPERSONATE = ("safari17_0", "safari18_0", "safari17_2_ios",
+               "chrome124", "chrome131")
+_cffi_target = None
+
+
 def fetch(url, depth=0):
+    global _cffi_target
     if HAVE_CFFI:
-        try:
-            r = cffi.get(url, impersonate="chrome120", timeout=20,
-                         headers={"Accept-Language": "en-US,en;q=0.9"},
-                         allow_redirects=True)
-        except Exception as e:
-            raise HttpErr(f"request failed: {e}")
-        if r.status_code >= 400:
-            raise HttpErr(f"HTTP {r.status_code}")
-        return r.content, r.headers.get("Content-Type", "")
+        targets = [_cffi_target] if _cffi_target else list(IMPERSONATE)
+        last = None
+        for t in targets:
+            try:
+                r = cffi.get(url, impersonate=t, timeout=20,
+                             headers={"Accept-Language": "en-US,en;q=0.9",
+                                      "Referer": START},
+                             allow_redirects=True)
+            except Exception as e:
+                last = HttpErr(f"request failed ({t}): {e}")
+                continue
+            if r.status_code == 403:
+                last = HttpErr(f"HTTP 403 ({t})")
+                continue
+            if r.status_code >= 400:
+                raise HttpErr(f"HTTP {r.status_code}")
+            if not _cffi_target:
+                _cffi_target = t
+                print(f"[fetch] using impersonate={t}", flush=True)
+            return r.content, r.headers.get("Content-Type", "")
+        raise last if last else HttpErr("HTTP 403")
 
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=ctx))
